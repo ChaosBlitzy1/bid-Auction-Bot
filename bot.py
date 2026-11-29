@@ -148,7 +148,8 @@ CREATE TABLE IF NOT EXISTS guild_config (
     leaderboard_page INTEGER NOT NULL DEFAULT 0,
     seller_tickets_enabled INTEGER NOT NULL DEFAULT 1,
     bids_bucks_info_channel_id INTEGER,
-    bids_bucks_info_message_id INTEGER
+    bids_bucks_info_message_id INTEGER,
+    bids_bucks_enabled INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS auctions (
@@ -388,6 +389,10 @@ def initialize_database():
             connection.execute("ALTER TABLE guild_config ADD COLUMN bids_bucks_info_channel_id INTEGER")
         if "bids_bucks_info_message_id" not in config_columns:
             connection.execute("ALTER TABLE guild_config ADD COLUMN bids_bucks_info_message_id INTEGER")
+        if "bids_bucks_enabled" not in config_columns:
+            connection.execute(
+                "ALTER TABLE guild_config ADD COLUMN bids_bucks_enabled INTEGER NOT NULL DEFAULT 1"
+            )
         auction_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(auctions)")
         }
@@ -1500,7 +1505,8 @@ async def ensure_bids_bucks_info_channel(guild: discord.Guild) -> discord.TextCh
         value=(
             "The reward is **5 Bid$ Bucks per eligible cashout ticket**. "
             "A cashout over $200 still earns 5—not 5 for every $100. "
-            "Cashouts of exactly $100 or less do not qualify."
+            "Cashouts of exactly $100 or less do not qualify. "
+            "Staff may temporarily pause rewards for the whole server."
         ),
         inline=False,
     )
@@ -1854,6 +1860,34 @@ def bids_bucks_balance(guild_id: int, member_id: int) -> int:
     return row["balance"] if row else 0
 
 
+def bids_bucks_enabled(guild_id: int) -> bool:
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT bids_bucks_enabled FROM guild_config WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+    return bool(row["bids_bucks_enabled"]) if row else True
+
+
+def set_bids_bucks_enabled(guild_id: int, enabled: bool) -> bool:
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT bids_bucks_enabled FROM guild_config WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+        previous = bool(row["bids_bucks_enabled"]) if row else True
+        connection.execute(
+            """
+            INSERT INTO guild_config(guild_id, bids_bucks_enabled)
+            VALUES (?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                bids_bucks_enabled = excluded.bids_bucks_enabled
+            """,
+            (guild_id, int(enabled)),
+        )
+    return previous
+
+
 def edit_bids_bucks_balance(
     guild_id: int,
     member_id: int,
@@ -1911,11 +1945,16 @@ def award_bids_bucks_for_cashout(
     member_id: int,
     winner_channel_id: int,
     winning_total: int,
-) -> tuple[bool, int]:
+) -> tuple[bool, int, bool]:
     """Award 5 bucks once per qualifying winner-ticket cashout."""
     with connect() as connection:
         awarded = False
-        if winning_total > 100:
+        config = connection.execute(
+            "SELECT bids_bucks_enabled FROM guild_config WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+        enabled = bool(config["bids_bucks_enabled"]) if config else True
+        if enabled and winning_total > 100:
             result = connection.execute(
                 """
                 INSERT OR IGNORE INTO bids_bucks_cashout_awards(
@@ -1939,7 +1978,7 @@ def award_bids_bucks_for_cashout(
             "SELECT balance FROM bids_bucks_balances WHERE guild_id = ? AND member_id = ?",
             (guild_id, member_id),
         ).fetchone()
-    return awarded, row["balance"] if row else 0
+    return awarded, row["balance"] if row else 0, enabled
 
 
 def member_auction_win_count(guild_id: int, member_id: int) -> int:
@@ -2944,13 +2983,18 @@ class PaymentView(discord.ui.View):
         fees = winner_ticket_fees(breakdown)
         total_due = amount_due_for(winning_total, fees)
         if is_winner:
-            bucks_awarded, bucks_balance = award_bids_bucks_for_cashout(
+            bucks_awarded, bucks_balance, bucks_enabled = award_bids_bucks_for_cashout(
                 interaction.guild.id,
                 auction["winner_id"],
                 auction["winner_channel_id"],
                 winning_total,
             )
-            if winning_total > 100 and bucks_awarded:
+            if not bucks_enabled:
+                bucks_description = (
+                    "Bid$ Bucks rewards are currently disabled by staff. "
+                    f"Your balance remains **{bucks_balance}**."
+                )
+            elif winning_total > 100 and bucks_awarded:
                 bucks_description = (
                     "You earned **5 Bid$ Bucks** for this cashout. "
                     f"Your new balance is **{bucks_balance}**."
@@ -2967,10 +3011,16 @@ class PaymentView(discord.ui.View):
                 )
         else:
             bucks_balance = bids_bucks_balance(interaction.guild.id, auction["winner_id"])
-            bucks_description = (
-                "The winner must press Cashout to receive Bid$ Bucks. "
-                f"Their current balance is **{bucks_balance}**."
-            )
+            if bids_bucks_enabled(interaction.guild.id):
+                bucks_description = (
+                    "The winner must press Cashout to receive Bid$ Bucks. "
+                    f"Their current balance is **{bucks_balance}**."
+                )
+            else:
+                bucks_description = (
+                    "Bid$ Bucks rewards are currently disabled by staff. "
+                    f"The winner's balance remains **{bucks_balance}**."
+                )
         bucks_embed = discord.Embed(
             title="💵 Bid$ Bucks Cashout",
             description=bucks_description,
@@ -4887,6 +4937,7 @@ STAFF_COMMAND_GUIDE_PAGES = (
         ("auction_bid_history", "Show every bid and the winner for one auction."),
         ("auction_remove_bid", "Remove an invalid bid and recalculate the auction."),
         ("auction_role_revoke", "Remove a member's auction tier roles until they win another auction."),
+        ("disable__enable_bids_bucks", "Enable or pause Bid$ Bucks rewards server-wide."),
         ("bids_bucks_edit", "Add, remove, or set a member's Bid$ Bucks balance."),
         ("bids_bucks_checker", "Let a member check their auction wins and Bid$ Bucks balance."),
         ("auction_switch_winner", "In a winner ticket, hand the auction to another winner."),
@@ -5291,6 +5342,50 @@ async def ticket_winner_vouch(interaction: discord.Interaction):
     )
 
 
+@bot.tree.command(
+    name="disable__enable_bids_bucks",
+    description="Enable or pause Bid$ Bucks rewards server-wide.",
+)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="Enable", value="enable"),
+        app_commands.Choice(name="Disable", value="disable"),
+    ]
+)
+@app_commands.describe(action="Enable or disable Bid$ Bucks rewards for this server")
+async def disable_enable_bids_bucks(
+    interaction: discord.Interaction,
+    action: app_commands.Choice[str],
+):
+    if not await require_staff(interaction):
+        return
+    enabled = action.value == "enable"
+    previous = set_bids_bucks_enabled(interaction.guild.id, enabled)
+    log_action(
+        interaction.guild.id,
+        interaction.user.id,
+        "bid_bucks_enabled" if enabled else "bid_bucks_disabled",
+        details=f"previous_enabled={int(previous)} enabled={int(enabled)}",
+    )
+    embed = discord.Embed(
+        title="💵 Bid$ Bucks Enabled" if enabled else "⏸️ Bid$ Bucks Disabled",
+        description=(
+            "Eligible cashouts can earn Bid$ Bucks again."
+            if enabled
+            else "Cashouts will not earn Bid$ Bucks until staff enable rewards again."
+        ),
+        color=discord.Color.green() if enabled else discord.Color.orange(),
+    )
+    embed.add_field(name="Previous status", value="Enabled" if previous else "Disabled", inline=True)
+    embed.add_field(name="Current status", value="Enabled" if enabled else "Disabled", inline=True)
+    embed.set_footer(text="This setting applies server-wide and does not change existing balances.")
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
 @bot.tree.command(name="bids_bucks_edit", description="Add, remove, or set a member's Bid$ Bucks balance.")
 @app_commands.choices(
     action=[
@@ -5382,6 +5477,11 @@ async def bids_bucks_checker(interaction: discord.Interaction):
     )
     embed.add_field(name="Auctions won", value=str(wins), inline=True)
     embed.add_field(name="Bid$ Bucks", value=str(balance), inline=True)
+    embed.add_field(
+        name="Rewards",
+        value="Enabled" if bids_bucks_enabled(interaction.guild.id) else "Temporarily disabled by staff",
+        inline=True,
+    )
     embed.set_footer(text="Earn 5 Bid$ Bucks for each eligible cashout over $100.")
     await interaction.response.send_message(
         embed=embed,
