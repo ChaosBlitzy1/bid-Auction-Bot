@@ -83,6 +83,7 @@ WINNER_FEE_TIERS = (
 QUEUE_CATEGORY_NAME = "📋・auction-queue"
 QUEUE_CHANNEL_NAME = "⏳・waiting-queue"
 AUCTION_LEADERBOARD_CHANNEL_NAME = "💰・auction-leaderboard"
+BIDS_BUCKS_INFO_CHANNEL_NAME = "💵・bids-bucks-info"
 AUCTION_SPENDING_ROLE_TIERS = (
     (1, 1567215814334095492),
     (501, 1567215897297555577),
@@ -145,7 +146,9 @@ CREATE TABLE IF NOT EXISTS guild_config (
     leaderboard_channel_id INTEGER,
     leaderboard_message_id INTEGER,
     leaderboard_page INTEGER NOT NULL DEFAULT 0,
-    seller_tickets_enabled INTEGER NOT NULL DEFAULT 1
+    seller_tickets_enabled INTEGER NOT NULL DEFAULT 1,
+    bids_bucks_info_channel_id INTEGER,
+    bids_bucks_info_message_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS auctions (
@@ -209,6 +212,23 @@ CREATE TABLE IF NOT EXISTS auction_spending_adjustments (
     actor_id INTEGER NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bids_bucks_balances (
+    guild_id INTEGER NOT NULL,
+    member_id INTEGER NOT NULL,
+    balance INTEGER NOT NULL DEFAULT 0 CHECK(balance >= 0),
+    PRIMARY KEY (guild_id, member_id)
+);
+
+CREATE TABLE IF NOT EXISTS bids_bucks_cashout_awards (
+    guild_id INTEGER NOT NULL,
+    winner_channel_id INTEGER NOT NULL,
+    member_id INTEGER NOT NULL,
+    winning_total INTEGER NOT NULL,
+    amount INTEGER NOT NULL DEFAULT 5,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (guild_id, winner_channel_id, member_id)
 );
 
 CREATE TABLE IF NOT EXISTS auction_spending_role_tiers (
@@ -364,6 +384,10 @@ def initialize_database():
             connection.execute("ALTER TABLE guild_config ADD COLUMN leaderboard_message_id INTEGER")
         if "leaderboard_page" not in config_columns:
             connection.execute("ALTER TABLE guild_config ADD COLUMN leaderboard_page INTEGER NOT NULL DEFAULT 0")
+        if "bids_bucks_info_channel_id" not in config_columns:
+            connection.execute("ALTER TABLE guild_config ADD COLUMN bids_bucks_info_channel_id INTEGER")
+        if "bids_bucks_info_message_id" not in config_columns:
+            connection.execute("ALTER TABLE guild_config ADD COLUMN bids_bucks_info_message_id INTEGER")
         auction_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(auctions)")
         }
@@ -1405,6 +1429,105 @@ async def ensure_queue_channel(guild: discord.Guild) -> discord.TextChannel:
     return channel
 
 
+async def ensure_bids_bucks_info_channel(guild: discord.Guild) -> discord.TextChannel:
+    config = get_config(guild.id)
+    channel = (
+        guild.get_channel(config["bids_bucks_info_channel_id"])
+        if config and config["bids_bucks_info_channel_id"]
+        else None
+    )
+    if not isinstance(channel, discord.TextChannel):
+        channel = discord.utils.get(guild.text_channels, name=BIDS_BUCKS_INFO_CHANNEL_NAME)
+
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(
+            view_channel=True,
+            read_message_history=True,
+            send_messages=False,
+        ),
+    }
+    if guild.me:
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            view_channel=True,
+            read_message_history=True,
+            send_messages=True,
+            manage_channels=True,
+            manage_messages=True,
+        )
+    if channel is None:
+        channel = await guild.create_text_channel(
+            BIDS_BUCKS_INFO_CHANNEL_NAME,
+            overwrites=overwrites,
+            topic="Read-only information about the Bid$ Bucks reward.",
+            reason="Create Bid$ Bucks information channel",
+        )
+    else:
+        await channel.edit(
+            name=BIDS_BUCKS_INFO_CHANNEL_NAME,
+            overwrites=overwrites,
+            reason="Refresh Bid$ Bucks information channel",
+        )
+
+    with connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO guild_config(guild_id, bids_bucks_info_channel_id)
+            VALUES (?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                bids_bucks_info_channel_id = excluded.bids_bucks_info_channel_id
+            """,
+            (guild.id, channel.id),
+        )
+
+    config = get_config(guild.id)
+    message = None
+    if config and config["bids_bucks_info_message_id"]:
+        try:
+            message = await channel.fetch_message(config["bids_bucks_info_message_id"])
+        except discord.NotFound:
+            message = None
+
+    embed = discord.Embed(
+        title="💵 Bid$ Bucks",
+        description=(
+            "Earn **5 Bid$ Bucks** when you press **Cashout** with more than **$100** "
+            "in auction wins on your ticket."
+        ),
+        color=discord.Color.gold(),
+    )
+    embed.add_field(
+        name="How rewards work",
+        value=(
+            "The reward is **5 Bid$ Bucks per eligible cashout ticket**. "
+            "A cashout over $200 still earns 5—not 5 for every $100. "
+            "Cashouts of exactly $100 or less do not qualify."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Check your balance",
+        value="Use `/bids_bucks_checker` to view your auction wins and Bid$ Bucks balance.",
+        inline=False,
+    )
+    embed.set_footer(text="This channel is read-only. Ask auction staff if you have questions.")
+
+    if message is None:
+        message = await channel.send(embed=embed)
+    else:
+        await message.edit(embed=embed)
+    with connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO guild_config(guild_id, bids_bucks_info_message_id)
+            VALUES (?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                bids_bucks_info_message_id = excluded.bids_bucks_info_message_id
+            """,
+            (guild.id, message.id),
+        )
+    return channel
+
+
 async def refresh_queue_message(channel: discord.TextChannel):
     with connect() as connection:
         rows = connection.execute(
@@ -1720,6 +1843,122 @@ def winner_ticket_total(winner_channel_id: int | None) -> tuple[int, int]:
             (winner_channel_id,),
         ).fetchone()
     return row["total"], row["wins"]
+
+
+def bids_bucks_balance(guild_id: int, member_id: int) -> int:
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT balance FROM bids_bucks_balances WHERE guild_id = ? AND member_id = ?",
+            (guild_id, member_id),
+        ).fetchone()
+    return row["balance"] if row else 0
+
+
+def edit_bids_bucks_balance(
+    guild_id: int,
+    member_id: int,
+    action: str,
+    amount: int,
+) -> tuple[bool, int, int]:
+    """Apply a staff balance edit and return success, previous balance, and new balance."""
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT balance FROM bids_bucks_balances WHERE guild_id = ? AND member_id = ?",
+            (guild_id, member_id),
+        ).fetchone()
+        previous_balance = row["balance"] if row else 0
+        if action == "add":
+            connection.execute(
+                """
+                INSERT INTO bids_bucks_balances(guild_id, member_id, balance)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, member_id)
+                DO UPDATE SET balance = bids_bucks_balances.balance + excluded.balance
+                """,
+                (guild_id, member_id, amount),
+            )
+        elif action == "remove":
+            result = connection.execute(
+                """
+                UPDATE bids_bucks_balances SET balance = balance - ?
+                WHERE guild_id = ? AND member_id = ? AND balance >= ?
+                """,
+                (amount, guild_id, member_id, amount),
+            )
+            if result.rowcount != 1:
+                return False, previous_balance, previous_balance
+        elif action == "set":
+            connection.execute(
+                """
+                INSERT INTO bids_bucks_balances(guild_id, member_id, balance)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, member_id)
+                DO UPDATE SET balance = excluded.balance
+                """,
+                (guild_id, member_id, amount),
+            )
+        else:
+            raise ValueError(f"Unsupported Bid$ Bucks edit action: {action}")
+        row = connection.execute(
+            "SELECT balance FROM bids_bucks_balances WHERE guild_id = ? AND member_id = ?",
+            (guild_id, member_id),
+        ).fetchone()
+    return True, previous_balance, row["balance"]
+
+
+def award_bids_bucks_for_cashout(
+    guild_id: int,
+    member_id: int,
+    winner_channel_id: int,
+    winning_total: int,
+) -> tuple[bool, int]:
+    """Award 5 bucks once per qualifying winner-ticket cashout."""
+    with connect() as connection:
+        awarded = False
+        if winning_total > 100:
+            result = connection.execute(
+                """
+                INSERT OR IGNORE INTO bids_bucks_cashout_awards(
+                    guild_id, winner_channel_id, member_id, winning_total, amount, created_at
+                ) VALUES (?, ?, ?, ?, 5, ?)
+                """,
+                (guild_id, winner_channel_id, member_id, winning_total, now()),
+            )
+            awarded = result.rowcount == 1
+            if awarded:
+                connection.execute(
+                    """
+                    INSERT INTO bids_bucks_balances(guild_id, member_id, balance)
+                    VALUES (?, ?, 5)
+                    ON CONFLICT(guild_id, member_id)
+                    DO UPDATE SET balance = bids_bucks_balances.balance + excluded.balance
+                    """,
+                    (guild_id, member_id),
+                )
+        row = connection.execute(
+            "SELECT balance FROM bids_bucks_balances WHERE guild_id = ? AND member_id = ?",
+            (guild_id, member_id),
+        ).fetchone()
+    return awarded, row["balance"] if row else 0
+
+
+def member_auction_win_count(guild_id: int, member_id: int) -> int:
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT COUNT(*) AS wins FROM (
+                SELECT winner_id AS member_id FROM auctions
+                WHERE guild_id = ? AND status = 'ended'
+                  AND winner_id IS NOT NULL AND final_bid IS NOT NULL
+                UNION ALL
+                SELECT winner_id AS member_id FROM auction_winner_archive
+                WHERE guild_id = ? AND status = 'ended'
+                  AND winner_id IS NOT NULL AND final_bid IS NOT NULL
+            ) WHERE member_id = ?
+            """,
+            (guild_id, guild_id, member_id),
+        ).fetchone()
+    return row["wins"]
 
 
 def member_auction_spending(guild_id: int) -> list[sqlite3.Row]:
@@ -2704,6 +2943,39 @@ class PaymentView(discord.ui.View):
         # every auction won here — never one fee per auction added together.
         fees = winner_ticket_fees(breakdown)
         total_due = amount_due_for(winning_total, fees)
+        if is_winner:
+            bucks_awarded, bucks_balance = award_bids_bucks_for_cashout(
+                interaction.guild.id,
+                auction["winner_id"],
+                auction["winner_channel_id"],
+                winning_total,
+            )
+            if winning_total > 100 and bucks_awarded:
+                bucks_description = (
+                    "You earned **5 Bid$ Bucks** for this cashout. "
+                    f"Your new balance is **{bucks_balance}**."
+                )
+            elif winning_total > 100:
+                bucks_description = (
+                    "The reward for this cashout was already credited. "
+                    f"Your balance is **{bucks_balance}**."
+                )
+            else:
+                bucks_description = (
+                    "This cashout does not qualify: the winning total must be **over $100**. "
+                    f"Your balance is **{bucks_balance}**."
+                )
+        else:
+            bucks_balance = bids_bucks_balance(interaction.guild.id, auction["winner_id"])
+            bucks_description = (
+                "The winner must press Cashout to receive Bid$ Bucks. "
+                f"Their current balance is **{bucks_balance}**."
+            )
+        bucks_embed = discord.Embed(
+            title="💵 Bid$ Bucks Cashout",
+            description=bucks_description,
+            color=discord.Color.gold(),
+        )
         lifetime_spending = member_lifetime_spending(interaction.guild.id, auction["winner_id"])
         spending_role, gained_spending_role, spending_role_id = await assign_auction_spending_role(
             interaction.guild,
@@ -2729,7 +3001,8 @@ class PaymentView(discord.ui.View):
                 f"**Total amount due: ${format_amount(total_due)}** (winning total + fee)\n\n"
                 f"**Lifetime auction spending:** ${format_amount(lifetime_spending)} · **Tier:** {spending_role}\n\n"
                 f"{item_lines}"
-            )
+            ),
+            embed=bucks_embed,
         )
         try:
             await interaction.channel.send(
@@ -2740,7 +3013,8 @@ class PaymentView(discord.ui.View):
                 f"**Fee{'s' if wins != 1 else ''}:** ${format_amount(fees)} "
                 f"(based on the ${format_amount(winning_total)} winning total)\n"
                 f"**Total to collect (winning total + fee):** **${format_amount(total_due)}**\n\n"
-                f"{item_lines}"
+                f"{item_lines}",
+                embed=bucks_embed,
             )
         except discord.HTTPException:
             pass
@@ -4325,6 +4599,11 @@ async def on_ready():
             except discord.HTTPException:
                 pass
         for guild in bot.guilds:
+            try:
+                await ensure_bids_bucks_info_channel(guild)
+            except discord.HTTPException as error:
+                print(f"Could not initialize Bid$ Bucks information channel in guild {guild.id}: {error}")
+        for guild in bot.guilds:
             ensure_auction_spending_role_tiers(guild.id)
             try:
                 await ensure_auction_leaderboard(guild, refresh_permissions=True)
@@ -4608,6 +4887,8 @@ STAFF_COMMAND_GUIDE_PAGES = (
         ("auction_bid_history", "Show every bid and the winner for one auction."),
         ("auction_remove_bid", "Remove an invalid bid and recalculate the auction."),
         ("auction_role_revoke", "Remove a member's auction tier roles until they win another auction."),
+        ("bids_bucks_edit", "Add, remove, or set a member's Bid$ Bucks balance."),
+        ("bids_bucks_checker", "Let a member check their auction wins and Bid$ Bucks balance."),
         ("auction_switch_winner", "In a winner ticket, hand the auction to another winner."),
         ("auction_setup", "Set the auction manager role and log channel."),
         ("bot_status", "Check bot health, configuration, and action-needed warnings."),
@@ -5007,6 +5288,105 @@ async def ticket_winner_vouch(interaction: discord.Interaction):
     await interaction.response.send_message(
         "Vouch reminder sent in this winner ticket.",
         ephemeral=True,
+    )
+
+
+@bot.tree.command(name="bids_bucks_edit", description="Add, remove, or set a member's Bid$ Bucks balance.")
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="Add", value="add"),
+        app_commands.Choice(name="Remove", value="remove"),
+        app_commands.Choice(name="Set balance", value="set"),
+    ]
+)
+@app_commands.describe(
+    member="Member whose Bid$ Bucks balance to edit",
+    action="Choose how to change the balance",
+    amount="Number of Bid$ Bucks to add/remove, or the new balance",
+)
+async def bids_bucks_edit(
+    interaction: discord.Interaction,
+    member: discord.Member,
+    action: app_commands.Choice[str],
+    amount: app_commands.Range[int, 0, MAX_BID],
+):
+    if not await require_staff(interaction):
+        return
+    if action.value != "set" and amount == 0:
+        embed = discord.Embed(
+            title="⚠️ Bid$ Bucks Not Changed",
+            description="Add and remove amounts must be greater than zero.",
+            color=discord.Color.orange(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+        return
+
+    succeeded, previous_balance, new_balance = edit_bids_bucks_balance(
+        interaction.guild.id,
+        member.id,
+        action.value,
+        amount,
+    )
+    if not succeeded:
+        embed = discord.Embed(
+            title="⚠️ Bid$ Bucks Not Changed",
+            description=(
+                f"<@{member.id}> has **{previous_balance}** Bid$ Bucks, "
+                f"so **{amount}** cannot be removed."
+            ),
+            color=discord.Color.orange(),
+        )
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+
+    log_action(
+        interaction.guild.id,
+        interaction.user.id,
+        "bid_bucks_edit",
+        details=(
+            f"member={member.id} action={action.value} amount={amount} "
+            f"previous={previous_balance} new={new_balance}"
+        ),
+    )
+    action_label = {"add": "Added", "remove": "Removed", "set": "Set"}[action.value]
+    embed = discord.Embed(
+        title="💵 Bid$ Bucks Updated",
+        description=f"{action_label} the balance for {member.mention}.",
+        color=discord.Color.green(),
+    )
+    embed.add_field(name="Previous balance", value=f"{previous_balance} Bid$ Bucks", inline=True)
+    embed.add_field(name="Change", value=f"{amount} Bid$ Bucks", inline=True)
+    embed.add_field(name="New balance", value=f"{new_balance} Bid$ Bucks", inline=True)
+    embed.set_footer(text=f"Updated by {interaction.user}")
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.tree.command(name="bids_bucks_checker", description="Check your auction wins and Bid$ Bucks balance.")
+async def bids_bucks_checker(interaction: discord.Interaction):
+    if not await require_server(interaction):
+        return
+    wins = member_auction_win_count(interaction.guild.id, interaction.user.id)
+    balance = bids_bucks_balance(interaction.guild.id, interaction.user.id)
+    embed = discord.Embed(
+        title="💵 Your Bid$ Bucks",
+        description=f"Here is your auction activity, {interaction.user.mention}.",
+        color=discord.Color.gold(),
+    )
+    embed.add_field(name="Auctions won", value=str(wins), inline=True)
+    embed.add_field(name="Bid$ Bucks", value=str(balance), inline=True)
+    embed.set_footer(text="Earn 5 Bid$ Bucks for each eligible cashout over $100.")
+    await interaction.response.send_message(
+        embed=embed,
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
