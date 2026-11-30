@@ -31,10 +31,7 @@ def _int_env_list(name: str) -> set[int]:
     }
 
 
-LEGACY_DATABASE_FILE = Path(__file__).with_name("auctions.sqlite3")
-DATABASE_FILE = Path(
-    os.getenv("AUCTION_DATABASE_PATH") or LEGACY_DATABASE_FILE
-).expanduser()
+DATABASE_FILE = Path(__file__).with_name("auctions.sqlite3")
 SELLER_TICKETS_FEATURE_ENABLED = (
     (os.getenv("ENABLE_SELLER_TICKETS") or "").strip().lower()
     in {"1", "true", "yes", "on"}
@@ -58,6 +55,8 @@ QUEUE_ROLE_IDS = _int_env_list("QUEUE_ROLE_IDS") or {
     1459747965509046386,
     1484615687048659044,
 }
+ADDITIONAL_STAFF_ROLE_ID = 1574647432183021569
+QUEUE_ROLE_IDS.add(ADDITIONAL_STAFF_ROLE_ID)
 AUCTION_ALERT_ROLE_ID = 1485265698556084225
 # Winners must not ping the server's Moderators role inside their private
 # auction-win ticket. This is enforced even if that role is made mentionable.
@@ -99,6 +98,8 @@ AUCTION_SPENDING_ROLE_TIERS = (
     (3001, 1567216054319710268),
 )
 AUCTION_LEADERBOARD_PAGE_SIZE = 20
+BIDS_BUCKS_SPENDING_MILESTONE = 100
+BIDS_BUCKS_REWARD_PER_MILESTONE = 5
 WAITING_TO_PAY_CATEGORY = "⏳・waiting-to-pay"
 PAID_NOT_CLAIMED_CATEGORY = "💵・paid-not-claimed"
 PAID_AND_CLAIMED_CATEGORY = "✅・paid-and-claimed"
@@ -364,32 +365,6 @@ def connect() -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
-
-
-def migrate_legacy_database() -> None:
-    if (
-        DATABASE_FILE.resolve() == LEGACY_DATABASE_FILE.resolve()
-        or DATABASE_FILE.exists()
-        or not LEGACY_DATABASE_FILE.is_file()
-    ):
-        return
-
-    DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    temporary_file = DATABASE_FILE.with_name(
-        f"{DATABASE_FILE.name}.{os.getpid()}.tmp"
-    )
-    source = sqlite3.connect(LEGACY_DATABASE_FILE, timeout=10)
-    try:
-        destination = sqlite3.connect(temporary_file, timeout=10)
-        try:
-            source.backup(destination)
-        finally:
-            destination.close()
-        os.replace(temporary_file, DATABASE_FILE)
-    finally:
-        source.close()
-        if temporary_file.exists():
-            temporary_file.unlink()
 
 
 def initialize_database():
@@ -1144,12 +1119,7 @@ async def close_ticket_channel(
 
 
 async def ensure_log_channel(guild: discord.Guild) -> discord.TextChannel | None:
-    """Return the auction log channel.
-
-    No channel is ever created: the separate auction-logs channel was removed,
-    so logs fall back to the seller-ticket panel channel rather than spawning a
-    new one. The resolved channel is still saved, so this only has to happen once.
-    """
+    """Return the auction log channel, or use the seller panel while enabled."""
     saved = log_channel_id(guild.id)
     if saved:
         channel = guild.get_channel(saved)
@@ -1157,6 +1127,8 @@ async def ensure_log_channel(guild: discord.Guild) -> discord.TextChannel | None
             return channel
         if bot.get_channel(saved) is not None:
             return bot.get_channel(saved)
+    if not SELLER_TICKETS_FEATURE_ENABLED:
+        return None
     # The saved channel is gone, so fall back to the panel channel and save it
     # rather than creating a dedicated log channel.
     channel = await ensure_ticket_panel_channel(guild)
@@ -1470,6 +1442,76 @@ async def ensure_queue_channel(guild: discord.Guild) -> discord.TextChannel:
     return channel
 
 
+async def ensure_additional_staff_role_access(guild: discord.Guild) -> None:
+    role = guild.get_role(ADDITIONAL_STAFF_ROLE_ID)
+    if role is None:
+        return
+
+    queue_permissions = discord.PermissionOverwrite(
+        view_channel=True,
+        read_message_history=True,
+        send_messages=True,
+        attach_files=True,
+    )
+    ticket_permissions = discord.PermissionOverwrite(
+        view_channel=True,
+        read_message_history=True,
+        send_messages=True,
+        manage_messages=True,
+    )
+    category_permissions = {
+        QUEUE_CATEGORY_NAME: queue_permissions,
+        WAITING_TO_PAY_CATEGORY: ticket_permissions,
+        PAID_NOT_CLAIMED_CATEGORY: ticket_permissions,
+        PAID_AND_CLAIMED_CATEGORY: ticket_permissions,
+        SELLER_TICKET_CATEGORY: ticket_permissions,
+    }
+
+    async def grant_access(channel, permissions: discord.PermissionOverwrite) -> None:
+        if channel.overwrites_for(role) == permissions:
+            return
+        overwrites = channel.overwrites
+        overwrites[role] = permissions
+        await channel.edit(
+            overwrites=overwrites,
+            reason="Grant the configured auction staff role access",
+        )
+
+    for category in guild.categories:
+        permissions = category_permissions.get(category.name)
+        if category.id == UNCLAIM_CATEGORY_ID:
+            permissions = ticket_permissions
+        if permissions is None:
+            continue
+        await grant_access(category, permissions)
+        for channel in category.text_channels:
+            await grant_access(channel, permissions)
+
+    queue_channel = discord.utils.get(
+        guild.text_channels,
+        name=QUEUE_CHANNEL_NAME,
+    )
+    if queue_channel is not None:
+        await grant_access(queue_channel, queue_permissions)
+
+    with connect() as connection:
+        ticket_channels = connection.execute(
+            """
+            SELECT winner_channel_id AS channel_id FROM auctions
+            WHERE guild_id = ? AND winner_channel_id IS NOT NULL
+            UNION
+            SELECT channel_id FROM seller_tickets WHERE guild_id = ?
+            """,
+            (guild.id, guild.id),
+        ).fetchall()
+    for row in ticket_channels:
+        channel = guild.get_channel(row["channel_id"]) or bot.get_channel(
+            row["channel_id"]
+        )
+        if isinstance(channel, discord.TextChannel):
+            await grant_access(channel, ticket_permissions)
+
+
 async def ensure_bids_bucks_info_channel(guild: discord.Guild) -> discord.TextChannel:
     config = get_config(guild.id)
     channel = (
@@ -1524,25 +1566,56 @@ async def ensure_bids_bucks_info_channel(guild: discord.Guild) -> discord.TextCh
     message = None
     if config and config["bids_bucks_info_message_id"]:
         try:
-            message = await channel.fetch_message(config["bids_bucks_info_message_id"])
+            candidate = await channel.fetch_message(
+                config["bids_bucks_info_message_id"]
+            )
+            if bot.user is not None and candidate.author.id == bot.user.id and any(
+                embed.title == "💵 Bid$ Bucks" for embed in candidate.embeds
+            ):
+                message = candidate
         except discord.NotFound:
             message = None
+    if message is None and bot.user is not None:
+        async for candidate in channel.history(limit=100):
+            if (
+                candidate.author.id == bot.user.id
+                and any(embed.title == "💵 Bid$ Bucks" for embed in candidate.embeds)
+            ):
+                message = candidate
+                break
 
     embed = discord.Embed(
         title="💵 Bid$ Bucks",
         description=(
-            "Earn **5 Bid$ Bucks** when you press **Cashout** with more than **$100** "
-            "in auction wins on your ticket."
+            "Earn Bid$ Bucks as your cumulative auction spending reaches each reward "
+            "milestone. Spending carries across cashouts and days."
         ),
         color=discord.Color.gold(),
     )
     embed.add_field(
-        name="How rewards work",
+        name="Reward rate",
         value=(
-            "The reward is **5 Bid$ Bucks per eligible cashout ticket**. "
-            "A cashout over $200 still earns 5—not 5 for every $100. "
-            "Cashouts of exactly $100 or less do not qualify. "
-            "Staff may temporarily pause rewards for the whole server."
+            f"Earn **${BIDS_BUCKS_REWARD_PER_MILESTONE} in Bid$ Bucks for every "
+            f"${BIDS_BUCKS_SPENDING_MILESTONE} spent**. Rewards stack: "
+            "**$100 spent = 5**, **$200 = 10**, and **$300 = 15 Bid$ Bucks**."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="Spending adds up",
+        value=(
+            "Your spending carries over between separate cashouts and days. For example, "
+            "**$50 today + $50 another day = $100 total**, earning **5 Bid$ Bucks**. "
+            "Any remaining spend carries toward your next milestone."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="How to earn",
+        value=(
+            "Press **Cashout** in your winner ticket. Rewards are based on winning "
+            "auction amounts, excluding ticket fees. Each ticket is counted once, and "
+            "you do not need to spend $100 in a single cashout."
         ),
         inline=False,
     )
@@ -1551,11 +1624,16 @@ async def ensure_bids_bucks_info_channel(guild: discord.Guild) -> discord.TextCh
         value="Use `/bids_bucks_checker` to view your auction wins and Bid$ Bucks balance.",
         inline=False,
     )
-    embed.set_footer(text="This channel is read-only. Ask auction staff if you have questions.")
+    embed.set_footer(
+        text=(
+            "Rewards may be paused by staff; spending while paused does not accrue. "
+            "Ask auction staff if you have questions."
+        )
+    )
 
     if message is None:
         message = await channel.send(embed=embed)
-    else:
+    elif len(message.embeds) != 1 or message.embeds[0].to_dict() != embed.to_dict():
         await message.edit(embed=embed)
     with connect() as connection:
         connection.execute(
@@ -1981,40 +2059,117 @@ def award_bids_bucks_for_cashout(
     member_id: int,
     winner_channel_id: int,
     winning_total: int,
-) -> tuple[bool, int, bool]:
-    """Award 5 bucks once per qualifying winner-ticket cashout."""
+) -> tuple[int, int, bool, int, bool]:
+    """Credit each new $100 cumulative-spending milestone once per cashout."""
     with connect() as connection:
-        awarded = False
         config = connection.execute(
             "SELECT bids_bucks_enabled FROM guild_config WHERE guild_id = ?",
             (guild_id,),
         ).fetchone()
         enabled = bool(config["bids_bucks_enabled"]) if config else True
-        if enabled and winning_total > 100:
-            result = connection.execute(
+        amount_awarded = 0
+        cumulative_spending = 0
+        already_processed = False
+        if enabled:
+            awards = connection.execute(
                 """
-                INSERT OR IGNORE INTO bids_bucks_cashout_awards(
-                    guild_id, winner_channel_id, member_id, winning_total, amount, created_at
-                ) VALUES (?, ?, ?, ?, 5, ?)
+                SELECT winner_channel_id, winning_total, amount
+                FROM bids_bucks_cashout_awards
+                WHERE guild_id = ? AND member_id = ?
+                ORDER BY created_at, winner_channel_id
                 """,
-                (guild_id, winner_channel_id, member_id, winning_total, now()),
+                (guild_id, member_id),
+            ).fetchall()
+            already_processed = any(
+                award["winner_channel_id"] == winner_channel_id
+                for award in awards
             )
-            awarded = result.rowcount == 1
-            if awarded:
+
+            cumulative_awards = 0
+            balance_adjustment = 0
+            for award in awards:
+                cumulative_spending += award["winning_total"]
+                required_awards = (
+                    cumulative_spending // BIDS_BUCKS_SPENDING_MILESTONE
+                ) * BIDS_BUCKS_REWARD_PER_MILESTONE
+                required_for_cashout = required_awards - cumulative_awards
+                cumulative_awards = required_awards
+                if award["amount"] != required_for_cashout:
+                    connection.execute(
+                        """
+                        UPDATE bids_bucks_cashout_awards SET amount = ?
+                        WHERE guild_id = ? AND winner_channel_id = ? AND member_id = ?
+                        """,
+                        (
+                            required_for_cashout,
+                            guild_id,
+                            award["winner_channel_id"],
+                            member_id,
+                        ),
+                    )
+                    balance_adjustment += max(
+                        0, required_for_cashout - award["amount"]
+                    )
+
+            if balance_adjustment:
                 connection.execute(
                     """
                     INSERT INTO bids_bucks_balances(guild_id, member_id, balance)
-                    VALUES (?, ?, 5)
+                    VALUES (?, ?, ?)
                     ON CONFLICT(guild_id, member_id)
                     DO UPDATE SET balance = bids_bucks_balances.balance + excluded.balance
                     """,
-                    (guild_id, member_id),
+                    (guild_id, member_id, balance_adjustment),
                 )
+
+            if not already_processed:
+                previous_spending = cumulative_spending
+                amount_awarded = (
+                    (previous_spending + winning_total)
+                    // BIDS_BUCKS_SPENDING_MILESTONE
+                    - previous_spending // BIDS_BUCKS_SPENDING_MILESTONE
+                ) * BIDS_BUCKS_REWARD_PER_MILESTONE
+                result = connection.execute(
+                    """
+                    INSERT OR IGNORE INTO bids_bucks_cashout_awards(
+                        guild_id, winner_channel_id, member_id, winning_total, amount, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        guild_id,
+                        winner_channel_id,
+                        member_id,
+                        winning_total,
+                        amount_awarded,
+                        now(),
+                    ),
+                )
+                if result.rowcount == 1:
+                    cumulative_spending += winning_total
+                else:
+                    amount_awarded = 0
+                    already_processed = True
+                if amount_awarded:
+                    connection.execute(
+                        """
+                        INSERT INTO bids_bucks_balances(guild_id, member_id, balance)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(guild_id, member_id)
+                        DO UPDATE SET balance = bids_bucks_balances.balance + excluded.balance
+                        """,
+                        (guild_id, member_id, amount_awarded),
+                    )
         row = connection.execute(
             "SELECT balance FROM bids_bucks_balances WHERE guild_id = ? AND member_id = ?",
             (guild_id, member_id),
         ).fetchone()
-    return awarded, row["balance"] if row else 0, enabled
+    return (
+        amount_awarded,
+        row["balance"] if row else 0,
+        enabled,
+        cumulative_spending,
+        already_processed,
+    )
 
 
 def member_auction_win_count(guild_id: int, member_id: int) -> int:
@@ -2733,13 +2888,7 @@ async def ensure_ticket_panel_channel(guild: discord.Guild) -> discord.TextChann
 
 
 async def ensure_ticket_panel(guild: discord.Guild | None = None):
-    """Post or refresh the seller-ticket panel, the entry point for seller tickets.
-
-    Previously this returned early whenever TICKET_PANEL_CHANNEL_ID was unset,
-    which removed the "Submit Items for Auction" button and with it the whole
-    seller-ticket flow. The channel is now resolved from the saved panel
-    message or created on demand, so the panel is always restored.
-    """
+    """Post or refresh the seller-ticket panel while seller tickets are enabled."""
     if not SELLER_TICKETS_FEATURE_ENABLED:
         return
     if guild is None:
@@ -2774,6 +2923,49 @@ async def ensure_ticket_panel(guild: discord.Guild | None = None):
             (guild.id, panel_message.id),
         )
     bot.add_view(SellerTicketPanelView(enabled), message_id=panel_message.id)
+
+
+async def remove_seller_ticket_panel_channel(guild: discord.Guild) -> None:
+    channel, panel_message = await find_ticket_panel_message(guild)
+    if not (
+        panel_message is not None
+        and bot.user is not None
+        and panel_message.author.id == bot.user.id
+        and any(
+            embed.title == "📨 Submit Items for Auction"
+            for embed in panel_message.embeds
+        )
+    ):
+        channel = None
+
+    if channel is None:
+        for channel_id in (TICKET_PANEL_CHANNEL_ID, DEFAULT_TICKET_PANEL_CHANNEL_ID):
+            if channel_id is None:
+                continue
+            candidate = guild.get_channel(channel_id) or bot.get_channel(channel_id)
+            if isinstance(candidate, discord.TextChannel):
+                channel = candidate
+                break
+    if channel is None:
+        channel = discord.utils.get(
+            guild.text_channels,
+            name=DEFAULT_TICKET_PANEL_CHANNEL_NAME,
+        )
+    if channel is None:
+        return
+
+    await channel.delete(reason="Remove disabled seller-ticket panel channel")
+    with connect() as connection:
+        connection.execute(
+            """
+            UPDATE guild_config
+            SET ticket_panel_message_id = NULL,
+                log_channel_id = CASE WHEN log_channel_id = ? THEN NULL ELSE log_channel_id END
+            WHERE guild_id = ?
+            """,
+            (channel.id, guild.id),
+        )
+    print(f"Removed seller-ticket panel channel {channel.id} from guild {guild.id}.")
 
 
 async def move_winner_channel(auction: sqlite3.Row, status: str, category_id: int | None = None):
@@ -3027,7 +3219,13 @@ class PaymentView(discord.ui.View):
         fees = winner_ticket_fees(breakdown)
         total_due = amount_due_for(winning_total, fees)
         if is_winner:
-            bucks_awarded, bucks_balance, bucks_enabled = award_bids_bucks_for_cashout(
+            (
+                bucks_awarded,
+                bucks_balance,
+                bucks_enabled,
+                cumulative_bucks_spending,
+                cashout_already_processed,
+            ) = award_bids_bucks_for_cashout(
                 interaction.guild.id,
                 auction["winner_id"],
                 auction["winner_channel_id"],
@@ -3038,19 +3236,27 @@ class PaymentView(discord.ui.View):
                     "Bid$ Bucks rewards are currently disabled by staff. "
                     f"Your balance remains **{bucks_balance}**."
                 )
-            elif winning_total > 100 and bucks_awarded:
+            elif cashout_already_processed:
                 bucks_description = (
-                    "You earned **5 Bid$ Bucks** for this cashout. "
-                    f"Your new balance is **{bucks_balance}**."
-                )
-            elif winning_total > 100:
-                bucks_description = (
-                    "The reward for this cashout was already credited. "
+                    "This ticket's cashout was already counted toward your spending "
+                    "progress; no additional reward was issued. "
                     f"Your balance is **{bucks_balance}**."
                 )
-            else:
+            elif bucks_awarded:
                 bucks_description = (
-                    "This cashout does not qualify: the winning total must be **over $100**. "
+                    f"You earned **{bucks_awarded} Bid$ Bucks** by reaching one or "
+                    f"more ${BIDS_BUCKS_SPENDING_MILESTONE} spending milestones. "
+                    f"Your new balance is **{bucks_balance}**."
+                )
+            else:
+                spending_until_next_reward = (
+                    BIDS_BUCKS_SPENDING_MILESTONE
+                    - cumulative_bucks_spending % BIDS_BUCKS_SPENDING_MILESTONE
+                )
+                bucks_description = (
+                    "This cashout was added to your cumulative spending progress. "
+                    f"Spend **${format_amount(spending_until_next_reward)} more** to "
+                    f"earn your next **{BIDS_BUCKS_REWARD_PER_MILESTONE} Bid$ Bucks**. "
                     f"Your balance is **{bucks_balance}**."
                 )
         else:
@@ -4679,14 +4885,16 @@ async def on_ready():
             ).fetchall()
         for ticket in open_tickets:
             bot.add_view(SellerTicketView(ticket["id"]))
-        # Restore the seller-ticket panel first, then resolve the log channel.
-        # The log channel falls back to the panel channel now that the separate
-        # auction-logs channel has been removed.
+        # Seller ticket intake is disabled, so remove only its panel channel;
+        # existing private seller-ticket conversations are left untouched.
         for guild in bot.guilds:
             try:
-                await ensure_ticket_panel(guild)
+                if SELLER_TICKETS_FEATURE_ENABLED:
+                    await ensure_ticket_panel(guild)
+                else:
+                    await remove_seller_ticket_panel_channel(guild)
             except discord.HTTPException as error:
-                print(f"Could not restore the ticket panel in {guild.id}: {error}")
+                print(f"Could not update the seller-ticket panel channel in {guild.id}: {error}")
         for guild in bot.guilds:
             try:
                 await ensure_log_channel(guild)
@@ -4697,6 +4905,11 @@ async def on_ready():
                 await ensure_bids_bucks_info_channel(guild)
             except discord.HTTPException as error:
                 print(f"Could not initialize Bid$ Bucks information channel in guild {guild.id}: {error}")
+        for guild in bot.guilds:
+            try:
+                await ensure_additional_staff_role_access(guild)
+            except discord.HTTPException as error:
+                print(f"Could not grant the new staff role channel access in guild {guild.id}: {error}")
         for guild in bot.guilds:
             ensure_auction_spending_role_tiers(guild.id)
             try:
@@ -5561,7 +5774,12 @@ async def bids_bucks_checker(interaction: discord.Interaction):
         value="Enabled" if bids_bucks_enabled(interaction.guild.id) else "Temporarily disabled by staff",
         inline=True,
     )
-    embed.set_footer(text="Earn 5 Bid$ Bucks for each eligible cashout over $100.")
+    embed.set_footer(
+        text=(
+            f"Earn {BIDS_BUCKS_REWARD_PER_MILESTONE} Bid$ Bucks for each cumulative "
+            f"${BIDS_BUCKS_SPENDING_MILESTONE} spent; progress carries across cashouts."
+        )
+    )
     await interaction.response.send_message(
         embed=embed,
         ephemeral=True,
@@ -7657,7 +7875,6 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         await interaction.response.send_message("That action could not be completed. Check the command values and try again.", ephemeral=True)
 
 
-migrate_legacy_database()
 initialize_database()
 
 TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("BOT_TOKEN")
