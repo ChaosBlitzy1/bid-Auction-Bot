@@ -31,7 +31,14 @@ def _int_env_list(name: str) -> set[int]:
     }
 
 
-DATABASE_FILE = Path(__file__).with_name("auctions.sqlite3")
+LEGACY_DATABASE_FILE = Path(__file__).with_name("auctions.sqlite3")
+DATABASE_FILE = Path(
+    os.getenv("AUCTION_DATABASE_PATH") or LEGACY_DATABASE_FILE
+).expanduser()
+SELLER_TICKETS_FEATURE_ENABLED = (
+    (os.getenv("ENABLE_SELLER_TICKETS") or "").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or "").strip()
 OPENAI_MODEL = (os.getenv("OPENAI_MODEL") or "gpt-4o-mini").strip()
 OPENAI_CHAT_COMPLETIONS_URL = "https://api.openai.com/v1/chat/completions"
@@ -352,10 +359,37 @@ CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, day_of_week, 
 
 
 def connect() -> sqlite3.Connection:
+    DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_FILE, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
+
+
+def migrate_legacy_database() -> None:
+    if (
+        DATABASE_FILE.resolve() == LEGACY_DATABASE_FILE.resolve()
+        or DATABASE_FILE.exists()
+        or not LEGACY_DATABASE_FILE.is_file()
+    ):
+        return
+
+    DATABASE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary_file = DATABASE_FILE.with_name(
+        f"{DATABASE_FILE.name}.{os.getpid()}.tmp"
+    )
+    source = sqlite3.connect(LEGACY_DATABASE_FILE, timeout=10)
+    try:
+        destination = sqlite3.connect(temporary_file, timeout=10)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+        os.replace(temporary_file, DATABASE_FILE)
+    finally:
+        source.close()
+        if temporary_file.exists():
+            temporary_file.unlink()
 
 
 def initialize_database():
@@ -598,6 +632,8 @@ def log_channel_id(guild_id: int) -> int | None:
 
 
 def seller_tickets_enabled(guild_id: int) -> bool:
+    if not SELLER_TICKETS_FEATURE_ENABLED:
+        return False
     config = get_config(guild_id)
     return config is None or config["seller_tickets_enabled"] != 0
 
@@ -2394,7 +2430,7 @@ class SellerTicketModal(discord.ui.Modal, title="Auction Request"):
             await interaction.response.send_message("Seller tickets can only be created in a server.", ephemeral=True)
             return
         if not seller_tickets_enabled(guild.id):
-            await interaction.response.send_message("Seller auction tickets are temporarily disabled because the queue is full. Please try again later.", ephemeral=True)
+            await interaction.response.send_message("Seller auction tickets are currently disabled. Please ask auction staff if you need help.", ephemeral=True)
             return
         category = await get_seller_ticket_category(guild)
         overwrites = {
@@ -2500,7 +2536,7 @@ class SellerTicketPanelView(discord.ui.View):
     @discord.ui.button(label="Create auction ticket", style=discord.ButtonStyle.primary, custom_id="seller-ticket:create")
     async def create_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not seller_tickets_enabled(interaction.guild.id):
-            await interaction.response.send_message("Seller auction tickets are temporarily disabled because the queue is full.", ephemeral=True)
+            await interaction.response.send_message("Seller auction tickets are currently disabled. Please ask auction staff if you need help.", ephemeral=True)
             return
         await interaction.response.send_modal(SellerTicketModal())
 
@@ -2604,6 +2640,12 @@ class TicketDashboardView(discord.ui.View):
         super().__init__(timeout=300)
 
     async def guard(self, interaction: discord.Interaction) -> bool:
+        if not SELLER_TICKETS_FEATURE_ENABLED:
+            await interaction.response.send_message(
+                "Seller auction tickets are temporarily disabled.",
+                ephemeral=True,
+            )
+            return False
         if not is_staff(interaction.user):
             await interaction.response.send_message("Only auction staff can manage seller tickets.", ephemeral=True)
             return False
@@ -2698,6 +2740,8 @@ async def ensure_ticket_panel(guild: discord.Guild | None = None):
     seller-ticket flow. The channel is now resolved from the saved panel
     message or created on demand, so the panel is always restored.
     """
+    if not SELLER_TICKETS_FEATURE_ENABLED:
+        return
     if guild is None:
         guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID and GUILD_ID.isdigit() else None
     if guild is None:
@@ -4319,8 +4363,8 @@ def member_chat_context(guild: discord.Guild) -> str:
         "change schedules, or take payment actions through chat.",
         "Members bid with the buttons on a live auction post, or with /bid using the "
         "auction ID and amount, then confirm.",
-        "Members submit items using the Submit Items for Auction panel to open a private "
-        "request ticket. Winner payment instructions are provided in the private winner ticket.",
+        "Members can submit items through the Submit Items for Auction panel when seller "
+        "ticket intake is enabled. Winner payment instructions are provided in the private winner ticket.",
     ]
     panel_channel = (
         guild.get_channel(TICKET_PANEL_CHANNEL_ID) if TICKET_PANEL_CHANNEL_ID else None
@@ -4666,6 +4710,12 @@ async def on_ready():
             # afterwards: doing so removed them from every other guild.
             bot.tree.copy_global_to(guild=development_guild)
             await bot.tree.sync(guild=development_guild)
+            if not SELLER_TICKETS_FEATURE_ENABLED:
+                for command in await bot.tree.fetch_commands():
+                    if command.name == "ticket_dashboard":
+                        await command.delete()
+            elif "ENABLE_SELLER_TICKETS" in os.environ:
+                await bot.tree.sync()
             print(f"Synced commands instantly to development server {GUILD_ID}.")
         else:
             await bot.tree.sync()
@@ -4982,9 +5032,22 @@ def staff_command_pages() -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
     New slash commands automatically appear on a generated page instead of
     being silently missing from the staff guide.
     """
+    pages = STAFF_COMMAND_GUIDE_PAGES
+    if not SELLER_TICKETS_FEATURE_ENABLED:
+        pages = tuple(
+            (
+                title,
+                tuple(
+                    (name, description)
+                    for name, description in commands
+                    if name != "ticket_dashboard"
+                ),
+            )
+            for title, commands in pages
+        )
     listed = {
         name
-        for _, commands in STAFF_COMMAND_GUIDE_PAGES
+        for _, commands in pages
         for name, _ in commands
     }
     missing = tuple(
@@ -4993,8 +5056,8 @@ def staff_command_pages() -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
         if command.name not in listed
     )
     if not missing:
-        return STAFF_COMMAND_GUIDE_PAGES
-    return (*STAFF_COMMAND_GUIDE_PAGES, ("Newly added commands", missing))
+        return pages
+    return (*pages, ("Newly added commands", missing))
 
 
 def command_argument_summary(command: discord.app_commands.Command) -> str:
@@ -5093,6 +5156,10 @@ async def ticket_dashboard(interaction: discord.Interaction):
         view=TicketDashboardView(),
         ephemeral=True,
     )
+
+
+if not SELLER_TICKETS_FEATURE_ENABLED:
+    bot.tree.remove_command("ticket_dashboard")
 
 
 class TicketCloseConfirmView(discord.ui.View):
@@ -5211,6 +5278,12 @@ async def ticket_add(interaction: discord.Interaction, member: discord.Member):
             ephemeral=True,
         )
         return
+    if seller_ticket is not None and not SELLER_TICKETS_FEATURE_ENABLED:
+        await interaction.response.send_message(
+            "Seller auction ticket commands are temporarily disabled.",
+            ephemeral=True,
+        )
+        return
 
     if member.id == guild.me.id:
         await interaction.response.send_message("I already have access to this ticket.", ephemeral=True)
@@ -5277,6 +5350,12 @@ async def ticket_close(interaction: discord.Interaction):
 
     if seller_ticket is None and winner_auction is None:
         await interaction.response.send_message("This channel is not a bot ticket.", ephemeral=True)
+        return
+    if seller_ticket is not None and not SELLER_TICKETS_FEATURE_ENABLED:
+        await interaction.response.send_message(
+            "Seller auction ticket commands are temporarily disabled.",
+            ephemeral=True,
+        )
         return
 
     await interaction.response.send_message(
@@ -7578,6 +7657,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         await interaction.response.send_message("That action could not be completed. Check the command values and try again.", ephemeral=True)
 
 
+migrate_legacy_database()
 initialize_database()
 
 TOKEN = os.getenv("DISCORD_BOT_TOKEN") or os.getenv("BOT_TOKEN")
