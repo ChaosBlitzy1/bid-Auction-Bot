@@ -2027,85 +2027,6 @@ def sync_auction_leaderboard_entry(auction_id: int) -> None:
         )
 
 
-async def sort_auction_ticket_channels(guild: discord.Guild) -> None:
-    with connect() as connection:
-        rows = connection.execute(
-            """
-            SELECT winner_channel_id, winner_id
-            FROM auctions
-            WHERE guild_id = ? AND status = 'ended'
-              AND winner_channel_id IS NOT NULL AND winner_id IS NOT NULL
-            UNION
-            SELECT winner_channel_id, winner_id
-            FROM auction_winner_archive
-            WHERE guild_id = ? AND status = 'ended'
-              AND winner_channel_id IS NOT NULL AND winner_id IS NOT NULL
-            """,
-            (guild.id, guild.id),
-        ).fetchall()
-    winners_by_channel: dict[int, set[int]] = {}
-    for row in rows:
-        winners_by_channel.setdefault(row["winner_channel_id"], set()).add(row["winner_id"])
-    channels_by_id = {
-        channel.id: channel
-        for channel in guild.text_channels
-        if channel.id in winners_by_channel
-    }
-    if not channels_by_id:
-        return
-
-    totals = {
-        row["member_id"]: row["total"]
-        for row in member_auction_spending(guild.id)
-    }
-    tier_thresholds = [threshold for threshold, _ in auction_spending_role_tiers(guild.id)]
-
-    def ticket_priority(channel: discord.TextChannel) -> tuple[int, int]:
-        member_priorities = []
-        for member_id in winners_by_channel[channel.id]:
-            amount = totals.get(member_id, 0)
-            unlocked_tier = max(
-                (threshold for threshold in tier_thresholds if amount >= threshold),
-                default=0,
-            )
-            member_priorities.append((unlocked_tier, amount))
-        return max(member_priorities, default=(0, 0))
-
-    for category in guild.categories:
-        current_order = [
-            channel
-            for channel in category.text_channels
-            if channel.id in channels_by_id
-        ]
-        if len(current_order) < 2:
-            continue
-        desired_order = sorted(
-            current_order,
-            key=lambda channel: (
-                *ticket_priority(channel),
-                channel.name.casefold(),
-            ),
-            reverse=True,
-        )
-        if [channel.id for channel in desired_order] == [
-            channel.id for channel in current_order
-        ]:
-            continue
-        for channel in reversed(desired_order):
-            try:
-                await channel.move(
-                    beginning=True,
-                    category=category,
-                    sync_permissions=False,
-                    reason="Order auction winner tickets by spending tier",
-                )
-            except (discord.Forbidden, discord.HTTPException) as error:
-                print(
-                    f"Could not order winner ticket {channel.id} in category "
-                    f"{category.id}: {error}"
-                )
-
-
 async def update_auction_leaderboard_for_ticket(channel: discord.TextChannel) -> None:
     if channel.category_id != AUCTION_LEADERBOARD_TRACKING_CATEGORY_ID:
         return
@@ -2139,7 +2060,6 @@ async def update_auction_leaderboard_for_ticket(channel: discord.TextChannel) ->
                 f"Could not refresh the auction leaderboard after ticket "
                 f"{channel.id} entered tracking category: {error}"
             )
-    await sort_auction_ticket_channels(channel.guild)
 
 
 async def reconcile_auction_leaderboard_category(guild: discord.Guild) -> None:
@@ -2147,12 +2067,6 @@ async def reconcile_auction_leaderboard_category(guild: discord.Guild) -> None:
     for channel in guild.text_channels:
         if channel.category_id == AUCTION_LEADERBOARD_TRACKING_CATEGORY_ID:
             member_ids.update(record_auction_leaderboard_ticket(guild.id, channel.id))
-    for member_id in member_ids:
-        await assign_auction_spending_role(
-            guild,
-            member_id,
-            member_lifetime_spending(guild.id, member_id),
-        )
     if member_ids:
         try:
             await refresh_auction_leaderboard(guild)
@@ -2161,7 +2075,6 @@ async def reconcile_auction_leaderboard_category(guild: discord.Guild) -> None:
                 f"Could not refresh the auction leaderboard while reconciling "
                 f"guild {guild.id}: {error}"
             )
-    await sort_auction_ticket_channels(guild)
 
 
 def ensure_auction_spending_role_tiers(guild_id: int) -> None:
@@ -3298,6 +3211,34 @@ class PaymentView(discord.ui.View):
         )
 
 
+def winner_ticket_channel_name(
+    guild: discord.Guild,
+    winner: discord.Member,
+    auction: sqlite3.Row,
+    spending_total: int | None = None,
+) -> str:
+    if spending_total is None:
+        spending_total = member_lifetime_spending(guild.id, winner.id) + (
+            auction["final_bid"] or 0
+        )
+    tier_role_id = spending_role_id(spending_total, guild.id)
+    tier_role = guild.get_role(tier_role_id) if tier_role_id else None
+
+    def safe_component(value: str, fallback: str) -> str:
+        return re.sub(r"[^a-z0-9-]", "-", value.lower()).strip("-") or fallback
+
+    tier_name = (
+        safe_component(tier_role.name, f"tier-{tier_role.id}")
+        if tier_role
+        else "no-tier"
+    )[:35].rstrip("-")
+    username = safe_component(winner.name, str(winner.id))[:32].rstrip("-")
+    item = safe_component(auction["item"], f"auction-{auction['id']}")
+    item_limit = max(1, 100 - len(tier_name) - len(username) - 2)
+    item = item[:item_limit].rstrip("-") or "auction"[:item_limit]
+    return f"{tier_name}-{username}-{item}"
+
+
 async def create_winner_channel(auction: sqlite3.Row):
     if not auction["winner_id"] or auction["winner_channel_id"]:
         return auction["winner_channel_id"]
@@ -3342,6 +3283,13 @@ async def create_winner_channel(auction: sqlite3.Row):
                     "UPDATE auctions SET is_repeat_win = 1 WHERE id = ?",
                     (auction["id"],),
                 )
+            try:
+                await channel.edit(
+                    name=winner_ticket_channel_name(guild, winner, auction),
+                    reason=f"Update winner ticket name for auction #{auction['id']}",
+                )
+            except (discord.Forbidden, discord.HTTPException) as error:
+                print(f"Could not rename winner ticket {channel.id}: {error}")
             # The winner already has this ticket, so the payment-method question
             # and the staff status buttons are not shown again here, even if
             # they never answered it the first time.
@@ -3359,8 +3307,6 @@ async def create_winner_channel(auction: sqlite3.Row):
                 )
             if channel.category_id == AUCTION_LEADERBOARD_TRACKING_CATEGORY_ID:
                 await update_auction_leaderboard_for_ticket(channel)
-            else:
-                await sort_auction_ticket_channels(guild)
             return channel.id
 
     overwrites = {
@@ -3405,10 +3351,8 @@ async def create_winner_channel(auction: sqlite3.Row):
         )
 
     waiting_category = await get_transaction_category(guild, WAITING_TO_PAY_CATEGORY)
-    safe_username = re.sub(r"[^a-z0-9-]", "-", winner.name.lower()).strip("-") or str(winner.id)
-    safe_username = safe_username[:75]
     channel = await guild.create_text_channel(
-        name=f"auction-win-{safe_username}",
+        name=winner_ticket_channel_name(guild, winner, auction),
         category=waiting_category,
         overwrites=overwrites,
         topic=f"Private transaction for auction #{auction['id']}",
@@ -3454,8 +3398,6 @@ async def create_winner_channel(auction: sqlite3.Row):
         )
     if channel.category_id == AUCTION_LEADERBOARD_TRACKING_CATEGORY_ID:
         await update_auction_leaderboard_for_ticket(channel)
-    else:
-        await sort_auction_ticket_channels(guild)
     try:
         ticket_link = f"https://discord.com/channels/{guild.id}/{channel.id}"
         await winner.send(
@@ -4703,8 +4645,6 @@ async def on_guild_channel_update(
         return
     if after.category_id == AUCTION_LEADERBOARD_TRACKING_CATEGORY_ID:
         await update_auction_leaderboard_for_ticket(after)
-    else:
-        await sort_auction_ticket_channels(after.guild)
 
 
 @bot.event
@@ -7062,16 +7002,20 @@ async def auction_switch_winner(
         except (discord.Forbidden, discord.HTTPException):
             pass
         try:
-            safe_username = re.sub(r"[^a-z0-9-]", "-", replacement.name.lower()).strip("-") or str(replacement.id)
             waiting_category = await get_transaction_category(guild, WAITING_TO_PAY_CATEGORY)
             await previous_channel.edit(
-                name=f"auction-win-{safe_username[:75]}",
+                name=winner_ticket_channel_name(
+                    guild,
+                    replacement,
+                    auction,
+                    spending_total=member_lifetime_spending(guild.id, replacement_id),
+                ),
                 category=waiting_category,
                 topic=f"Private transaction for auction #{auction['id']}",
                 reason=f"Winner replaced by {interaction.user}",
             )
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+        except (discord.Forbidden, discord.HTTPException) as error:
+            print(f"Could not rename or move winner ticket {previous_channel.id}: {error}")
         await post_winner_switch_notice(
             previous_channel,
             fetch_auction(auction["id"]),
